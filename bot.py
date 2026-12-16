@@ -189,13 +189,34 @@ _STATE = None               # kanal son-mesaj takibi icin (sync sirasinda dolu)
 _POLL_OK = False
 
 
+KNOWN_MAX = 300             # takip edilen son kanal mesaji kimligi sayisi
+
+
+def _set_known(state, known):
+    state["tg_known"] = known
+    state["tg_last_id"] = known[-1] if known else None
+
+
 def note_channel_msg(msg_id):
-    """Kanalda goruldugu bilinen en buyuk mesaj kimligini gunceller."""
+    """Kanalda var oldugu bilinen bir mesaji kaydeder."""
     if _STATE is None or not msg_id:
         return
-    known = _STATE.get("tg_last_id") or 0
-    if msg_id > known:
-        _STATE["tg_last_id"] = msg_id
+    known = list(_STATE.get("tg_known") or [])
+    if msg_id not in known:
+        known.append(msg_id)
+        known.sort()
+        known = known[-KNOWN_MAX:]
+    _set_known(_STATE, known)
+
+
+def forget_channel_msgs(ids):
+    """Botun kendi sildigi mesajlari takipten dusurur; boylece kanaldaki
+    son mesaj yeniden hesaplanir. (Baskalarinin sildigi mesajlari Telegram
+    bildirmedigi icin bunlar bilinemez.)"""
+    if _STATE is None or not ids:
+        return
+    gone = set(ids)
+    _set_known(_STATE, [i for i in (_STATE.get("tg_known") or []) if i not in gone])
 
 
 def poll_channel(state):
@@ -204,8 +225,10 @@ def poll_channel(state):
     global _POLL_OK
     now = int(time.time())
     seen = state.get("tg_seen_at", 0)
-    if seen and now - seen > STALE_AFTER and state.get("tg_last_id") is not None:
-        state["tg_last_id"] = None
+    if "tg_known" not in state and state.get("tg_last_id"):
+        state["tg_known"] = [state["tg_last_id"]]  # eski durum dosyasindan gecis
+    if seen and now - seen > STALE_AFTER and state.get("tg_known"):
+        _set_known(state, [])
         log("Uyari: kanal takibi uzun sure durdu; yeni bir gonderiye kadar devam mesaji eklenmeyecek.")
     offset = state.get("tg_offset")
     try:
@@ -296,15 +319,22 @@ def tg_delete(ids):
         return
     try:
         tg("deleteMessages", {"chat_id": CHAT_ID, "message_ids": ids})
+        forget_channel_msgs(ids)  # bulunamayanlar zaten yok sayilir
         return
     except ApiError:
         pass
     failed = 0
+    removed = []
     for i in ids:
         try:
             tg("deleteMessage", {"chat_id": CHAT_ID, "message_id": i})
-        except ApiError:
-            failed += 1
+            removed.append(i)
+        except ApiError as e:
+            if "not found" in e.desc.lower():
+                removed.append(i)  # mesaj zaten yok
+            else:
+                failed += 1
+    forget_channel_msgs(removed)
     if failed:
         log(f"Uyari: {failed} mesaj silinemedi (Telegram 48 saat siniri veya yetki).")
 
