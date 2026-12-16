@@ -182,6 +182,61 @@ def get_token(state):
 # --------------------------------------------------------------------------- #
 # Telegram Bot API
 # --------------------------------------------------------------------------- #
+SEND_METHODS = {"sendMessage", "sendPhoto", "sendVideo", "sendMediaGroup"}
+STALE_AFTER = 20 * 3600     # Telegram bekleyen guncellemeleri ~24 saat tutar
+SEEN_REWRITE = 6 * 3600     # takip zaman damgasini en fazla 6 saatte bir yaz
+_STATE = None               # kanal son-mesaj takibi icin (sync sirasinda dolu)
+_POLL_OK = False
+
+
+def note_channel_msg(msg_id):
+    """Kanalda goruldugu bilinen en buyuk mesaj kimligini gunceller."""
+    if _STATE is None or not msg_id:
+        return
+    known = _STATE.get("tg_last_id") or 0
+    if msg_id > known:
+        _STATE["tg_last_id"] = msg_id
+
+
+def poll_channel(state):
+    """Diger yoneticilerin kanala attigi mesajlari getUpdates ile ogrenir.
+    Bot kendi mesajlarini guncelleme olarak almaz; onlari tg() kaydeder."""
+    global _POLL_OK
+    now = int(time.time())
+    seen = state.get("tg_seen_at", 0)
+    if seen and now - seen > STALE_AFTER and state.get("tg_last_id") is not None:
+        state["tg_last_id"] = None
+        log("Uyari: kanal takibi uzun sure durdu; yeni bir gonderiye kadar devam mesaji eklenmeyecek.")
+    offset = state.get("tg_offset")
+    try:
+        while True:
+            ups = tg("getUpdates", {"offset": offset, "timeout": 0, "limit": 100,
+                                    "allowed_updates": ["channel_post"]}) or []
+            if not ups:
+                break
+            for u in ups:
+                offset = u["update_id"] + 1
+                post = u.get("channel_post") or {}
+                chat = post.get("chat") or {}
+                if str(chat.get("id")) == CHAT_ID or (
+                        chat.get("username") and "@" + chat["username"] == CHAT_ID):
+                    note_channel_msg(post.get("message_id"))
+    except ApiError as e:
+        log(f"Uyari: kanal takibi okunamadi ({e.code}); bu calismada devam mesaji eklenmeyecek.")
+        _POLL_OK = False
+        return
+    if offset is not None:
+        state["tg_offset"] = offset
+    if now - seen > SEEN_REWRITE:
+        state["tg_seen_at"] = now
+    _POLL_OK = True
+
+
+def is_last_in_channel(state, msg_id):
+    """msg_id kanaldaki en son mesaj mi? Emin olunamiyorsa False."""
+    return _POLL_OK and state.get("tg_last_id") is not None and state["tg_last_id"] == msg_id
+
+
 def tg(method, data=None, files=None):
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
     payload = {}
@@ -205,7 +260,12 @@ def tg(method, data=None, files=None):
         except ValueError:
             body = {}
         if body.get("ok"):
-            return body.get("result")
+            result = body.get("result")
+            if method in SEND_METHODS:
+                msgs = result if isinstance(result, list) else [result]
+                for m in msgs:
+                    note_channel_msg(m.get("message_id"))
+            return result
         last = ApiError("telegram", r.status_code, body.get("error_code"), body.get("description", ""))
         if r.status_code == 429:
             time.sleep(int((body.get("parameters") or {}).get("retry_after", 5)) + 1)
@@ -513,7 +573,7 @@ def send_post(post, token):
     return record
 
 
-def sync_edit(rec, post):
+def sync_edit(rec, post, state=None):
     caption = post.get("caption") or ""
     if rec["is_text_only"]:
         tg_edit("editMessageText", {"chat_id": CHAT_ID, "message_id": rec["caption_msg_id"],
@@ -527,9 +587,14 @@ def sync_edit(rec, post):
         if tail and extra:
             tg_edit("editMessageText", {"chat_id": CHAT_ID, "message_id": extra, "text": tail})
         elif tail:
-            new = tg("sendMessage", {"chat_id": CHAT_ID, "text": tail})["message_id"]
-            rec["extra_msg_id"] = new
-            rec["msg_ids"].append(new)
+            # Devam mesaji yalnizca gonderinin hemen altina dusecekse eklenir;
+            # arada baska mesaj varsa (veya emin olunamiyorsa) eklenmez.
+            if state is not None and is_last_in_channel(state, max(rec["msg_ids"])):
+                new = tg("sendMessage", {"chat_id": CHAT_ID, "text": tail})["message_id"]
+                rec["extra_msg_id"] = new
+                rec["msg_ids"].append(new)
+            else:
+                log("Bilgi: arada baska mesaj var; devam mesaji eklenmedi, aciklama kisaltilmis kaldi.")
         elif extra:
             tg_delete([extra])
             rec["msg_ids"] = [m for m in rec["msg_ids"] if m != extra]
@@ -541,6 +606,9 @@ def sync_edit(rec, post):
 # Ana akis
 # --------------------------------------------------------------------------- #
 def sync(state, token):
+    global _STATE
+    _STATE = state
+    poll_channel(state)
     if time.time() - state.get("token_at", 0) > REFRESH_AFTER:
         try:
             token = refresh_token(state, token)
@@ -598,7 +666,7 @@ def sync(state, token):
         rec.pop("miss", None)
         if sha(p.get("caption") or "") != rec["caption_hash"]:
             try:
-                sync_edit(rec, p)
+                sync_edit(rec, p, state)
                 edited += 1
             except ApiError as e:
                 log(f"Hata: aciklama guncellenemedi: {e}")
