@@ -9,6 +9,10 @@ on:
         description: "Ilk calistirmada en son 1 gonderiyi de aktar"
         type: boolean
         default: false
+      check_only:
+        description: "Sadece kontrol et (kanala hicbir sey gonderme)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -39,7 +43,7 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           STATE_KEY: ${{ secrets.STATE_KEY }}
           SYNC_LATEST_ON_INIT: ${{ inputs.sync_latest_on_init && 'true' || 'false' }}
-        run: python bot.py sync
+        run: python bot.py ${{ inputs.check_only && 'check' || 'sync' }}
 
       - name: Commit state
         if: always()
