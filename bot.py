@@ -24,7 +24,8 @@ from contextlib import ExitStack
 import requests
 from cryptography.fernet import Fernet, InvalidToken
 
-IG_API = "https://graph.instagram.com"
+IG_API = "https://graph.instagram.com"          # Instagram Login token'lari (IGAA...)
+FB_API = "https://graph.facebook.com/v23.0"     # Unified/Facebook Login token'lari (EAA...)
 STATE_FILE = os.environ.get("STATE_FILE", "state.enc")
 TRACK = 25                      # duzenleme/silme icin izlenen son gonderi sayisi
 CAPTION_LIMIT = 1024            # Telegram medya aciklama siniri
@@ -101,12 +102,29 @@ def save_state(fernet, state):
 # --------------------------------------------------------------------------- #
 # Instagram API
 # --------------------------------------------------------------------------- #
+def is_fb_token(token):
+    """EAA... ile baslayan token'lar graph.facebook.com uzerinden calisir
+    (sistem kullanicisi token'i; suresi dolmaz, yenileme gerekmez)."""
+    return token.startswith("EAA")
+
+
+def media_list_path(token):
+    if is_fb_token(token):
+        uid = os.environ.get("IG_USER_ID", "").strip()
+        if not uid:
+            sys.exit("Hata: EAA token'i icin IG_USER_ID secret'i gerekli.")
+        mask(uid)
+        return f"{uid}/media"
+    return "me/media"
+
+
 def ig_get(path, token, **params):
     params["access_token"] = token
+    base = FB_API if is_fb_token(token) else IG_API
     last = None
     for _ in range(3):
         try:
-            r = requests.get(f"{IG_API}/{path}", params=params, timeout=60)
+            r = requests.get(f"{base}/{path}", params=params, timeout=60)
         except requests.RequestException as e:
             last = ApiError("instagram", desc=type(e).__name__)
             time.sleep(5)
@@ -128,7 +146,11 @@ def ig_get(path, token, **params):
 
 
 def refresh_token(state, token):
-    res = ig_get("refresh_access_token", token, grant_type="ig_refresh_token")
+    if is_fb_token(token):
+        state["token_at"] = int(time.time())
+        log("Sistem kullanicisi token'i suresizdir; yenileme gerekmiyor.")
+        return token
+    res =ig_get("refresh_access_token", token, grant_type="ig_refresh_token")
     new = res.get("access_token")
     if not new:
         raise ApiError("instagram", desc="yeni token alinamadi")
@@ -525,7 +547,7 @@ def sync(state, token):
         except ApiError as e:
             log(f"Uyari: otomatik token yenileme basarisiz (kod={e.code}).")
 
-    data = ig_get("me/media", token, fields=FIELDS, limit=TRACK).get("data") or []
+    data = ig_get(media_list_path(token), token, fields=FIELDS, limit=TRACK).get("data") or []
     data.sort(key=lambda p: p.get("timestamp", ""))
     posts = state.setdefault("posts", {})
     fails = state.setdefault("fail", {})
