@@ -637,6 +637,35 @@ def sync(state, token):
     return code
 
 
+def check(token):
+    """Kanala hicbir sey gondermeden baglantilari ve yetkileri dogrular."""
+    ok = True
+    try:
+        data = ig_get(media_list_path(token), token, fields="id", limit=TRACK).get("data") or []
+        log(f"Instagram: OK ({len(data)} gonderi okunabildi).")
+    except ApiError as e:
+        log(f"Instagram: HATA {e}")
+        ok = False
+    try:
+        me = tg("getMe")
+        log("Telegram bot token: OK.")
+        member = tg("getChatMember", {"chat_id": CHAT_ID, "user_id": me["id"]})
+        status = member.get("status")
+        log(f"Telegram kanal erisimi: OK (durum={status}).")
+        if status != "administrator":
+            log("Telegram: HATA bot kanalda yonetici degil.")
+            ok = False
+        for perm in ("can_post_messages", "can_edit_messages", "can_delete_messages"):
+            val = bool(member.get(perm))
+            log(f"  {perm}: {'evet' if val else 'HAYIR'}")
+            ok = ok and val
+    except ApiError as e:
+        log(f"Telegram: HATA {e}")
+        ok = False
+    log("SONUC: " + ("her sey hazir." if ok else "duzeltilmesi gereken sorun var."))
+    return 0 if ok else 1
+
+
 def main():
     global BOT_TOKEN, CHAT_ID
     mode = sys.argv[1] if len(sys.argv) > 1 else "sync"
@@ -662,12 +691,14 @@ def main():
         token = get_token(state)
         if mode == "refresh":
             refresh_token(state, token)
+        elif mode == "check":
+            code = check(token)
         elif mode == "sync":
             if not BOT_TOKEN or not CHAT_ID:
                 sys.exit("Hata: TG_BOT_TOKEN veya TG_CHAT_ID tanimli degil.")
             code = sync(state, token)
         else:
-            sys.exit("Kullanim: python bot.py [sync|refresh]")
+            sys.exit("Kullanim: python bot.py [sync|refresh|check]")
     except ApiError as e:
         log(f"Hata: {e}")
         code = 1
